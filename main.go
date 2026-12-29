@@ -87,6 +87,11 @@ type Volume struct {
 	OrderIndex int    `json:"orderIndex"`
 	GroupID    int64  `json:"groupId"`
 	Icon       string `json:"icon"`
+	// Status is online, offline or unverified, decided by volume identity
+	// rather than by whatever drive currently uses the stored letter.
+	Status      string `json:"status"`
+	CurrentPath string `json:"currentPath"`
+	Identity    string `json:"identity"`
 }
 
 type FileRow struct {
@@ -116,76 +121,36 @@ func main() {
 	autoOpen := flag.Bool("auto-open", envOr("AUTO_OPEN", strconv.FormatBool(autoOpenDefault)) == "true", "open the default browser")
 	flag.Parse()
 
+	log.SetOutput(io.MultiWriter(appLogBuffer, os.Stdout))
 	if err := os.MkdirAll(filepath.Dir(*dbPath), 0755); err != nil {
 		fatal(err)
 	}
-	compressedDB, err := openCompressedDatabase(*dbPath)
-	if err != nil {
-		fatal(err)
-	}
-	defer func() { compressedDB.Close() }()
-	db := compressedDB.DB
-	db.SetMaxOpenConns(1)
-	if _, err = db.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
-		fatal(err)
-	}
-	if err = initDB(db); err != nil {
-		fatal(err)
-	}
-	upgraded, err := compactSchema(db)
-	if err != nil {
-		fatal(err)
-	}
-	if upgraded {
-		// The upgrade leaves the old table's pages free inside the container.
-		// Rebuilding it from live data returns that space to the disk and
-		// recompresses every page at the current level.
-		log.Print("Repacking the catalogue (one time only)...")
-		if err := compressedDB.Close(); err != nil {
-			fatal(err)
-		}
-		if err := vault.CompactLogical(sqlite.Config{Path: *dbPath}, vault.Options{Level: catalogueCompression}); err != nil {
-			log.Printf("Could not repack the catalogue; it remains usable: %v", err)
-		}
-		if compressedDB, err = openCompressedDatabase(*dbPath); err != nil {
-			fatal(err)
-		}
-		db = compressedDB.DB
-		db.SetMaxOpenConns(1)
-		if _, err = db.Exec(`PRAGMA synchronous=NORMAL`); err != nil {
-			fatal(err)
-		}
-	}
-
-	app := &App{db: db, dbPath: *dbPath, scans: make(map[int64]*ScanState)}
 	auth, err := newAuth(*dbPath)
 	if err != nil {
 		fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", app.handleIndex)
-	mux.HandleFunc("/api/volumes", app.handleVolumes)
-	mux.HandleFunc("/api/groups", app.handleGroups)
-	mux.HandleFunc("/api/volumes/reorder", app.handleReorderVolumes)
-	mux.HandleFunc("/api/volumes/", app.handleVolumeActions)
-	mux.HandleFunc("/api/files", app.handleFiles)
-	mux.HandleFunc("/api/folders", app.handleFolders)
-	mux.HandleFunc("/api/exclusions", app.handleExclusions)
-	mux.HandleFunc("/api/browse-host", app.handleBrowse)
-	mux.HandleFunc("/api/scan", app.handleScan)
-	mux.HandleFunc("/api/events", app.handleEvents)
-
-	mux.HandleFunc("/api/logs", app.handleLogs)
-	mux.HandleFunc("/api/database/export", app.handleDatabaseExport)
-	mux.HandleFunc("/api/database/import", app.handleDatabaseImport)
-	mux.HandleFunc("/api/database/progress", handleDatabaseProgress)
-	mux.HandleFunc("/api/database/info", app.handleDatabaseInfo)
+	// The server starts before the catalogue is opened so the window can show
+	// upgrade progress; the gate serves only that page until it is ready.
+	gate := &startupGate{}
+	go func() {
+		defer func() {
+			if p := recover(); p != nil {
+				failStartup(fmt.Errorf("unexpected error while opening the catalogue: %v", p))
+			}
+		}()
+		compressedDB, err := prepareCatalogue(*dbPath)
+		if err != nil {
+			failStartup(err)
+			return
+		}
+		app := &App{db: compressedDB.DB, dbPath: *dbPath, scans: make(map[int64]*ScanState)}
+		gate.app.Store(app.routes())
+	}()
 	addr := ":" + *port
 	if auth.noPassword {
 		addr = "127.0.0.1:" + *port
 	}
-	server := &http.Server{Addr: addr, Handler: logging(auth.protect(mux)), ReadHeaderTimeout: 10 * time.Second}
-	log.SetOutput(io.MultiWriter(appLogBuffer, os.Stdout))
+	server := &http.Server{Addr: addr, Handler: logging(auth.protect(gate)), ReadHeaderTimeout: 10 * time.Second}
 	log.Printf("WhereIsIt listening on http://localhost:%s (database: %s)", *port, *dbPath)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -211,6 +176,28 @@ func main() {
 	}
 }
 
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", a.handleIndex)
+	mux.HandleFunc("/api/volumes", a.handleVolumes)
+	mux.HandleFunc("/api/groups", a.handleGroups)
+	mux.HandleFunc("/api/volumes/reorder", a.handleReorderVolumes)
+	mux.HandleFunc("/api/volumes/", a.handleVolumeActions)
+	mux.HandleFunc("/api/files", a.handleFiles)
+	mux.HandleFunc("/api/folders", a.handleFolders)
+	mux.HandleFunc("/api/exclusions", a.handleExclusions)
+	mux.HandleFunc("/api/browse-host", a.handleBrowse)
+	mux.HandleFunc("/api/volume-name", a.handleVolumeName)
+	mux.HandleFunc("/api/scan", a.handleScan)
+	mux.HandleFunc("/api/events", a.handleEvents)
+	mux.HandleFunc("/api/logs", a.handleLogs)
+	mux.HandleFunc("/api/database/export", a.handleDatabaseExport)
+	mux.HandleFunc("/api/database/import", a.handleDatabaseImport)
+	mux.HandleFunc("/api/database/progress", handleDatabaseProgress)
+	mux.HandleFunc("/api/database/info", a.handleDatabaseInfo)
+	return mux
+}
+
 func initDB(db *sql.DB) error {
 	// A database restored by unpacking a backup by hand has no search index.
 	var hasSearch int
@@ -221,18 +208,8 @@ func initDB(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='files'`).Scan(&hasFiles); err != nil {
 		return err
 	}
-	_, err := db.Exec(`
-CREATE TABLE IF NOT EXISTS volumes (
- id INTEGER PRIMARY KEY,
- label TEXT NOT NULL,
- path TEXT NOT NULL UNIQUE,
- total_size INTEGER NOT NULL DEFAULT 0,
- file_count INTEGER NOT NULL DEFAULT 0,
- scanned_at TEXT NOT NULL DEFAULT '',
- order_index INTEGER NOT NULL DEFAULT 0,
- group_id INTEGER NOT NULL DEFAULT 0,
- icon TEXT NOT NULL DEFAULT 'hard-drive'
-);
+	_, err := db.Exec(volumesTableSQL("volumes") + `
+CREATE INDEX IF NOT EXISTS idx_volumes_path ON volumes(path);
 CREATE TABLE IF NOT EXISTS folders (
  id INTEGER PRIMARY KEY,
  volume_id INTEGER NOT NULL REFERENCES volumes(id) ON DELETE CASCADE,
@@ -241,15 +218,16 @@ CREATE TABLE IF NOT EXISTS folders (
  parent_path TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_folders_volume_parent ON folders(volume_id,parent_path,name);
-CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
-CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension);
 CREATE TABLE IF NOT EXISTS scan_exclusions (
  id INTEGER PRIMARY KEY, pattern TEXT NOT NULL UNIQUE,
  enabled INTEGER NOT NULL DEFAULT 1
 );
 INSERT OR IGNORE INTO scan_exclusions(pattern,enabled) VALUES
  ('System Volume Information',1),('$RECYCLE.BIN',1),('bin',1),('proc',1),('sys',1),('dev',1);
-` + filesTable + ftsSchema)
+` + filesTable + `
+CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
+CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension);
+` + ftsSchema)
 	if err != nil {
 		return err
 	}
@@ -478,9 +456,19 @@ func importDatabaseFile(db *sql.DB, path string, report reportFunc) error {
 			return err
 		}
 	}
+	// Backups from before v1.3 have no volume identity; their volumes are
+	// imported unverified and identified when their drives are connected.
+	importedHasKey, err := tableHasColumn(tx, "imported", "volumes", "volume_key")
+	if err != nil {
+		return err
+	}
+	volumeInsert := `INSERT INTO volumes(id,label,path,volume_key,total_size,file_count,scanned_at,order_index,group_id,icon) SELECT id,label,path,` + legacyKeyExpr("imported.volumes") + `,total_size,file_count,scanned_at,order_index,group_id,icon FROM imported.volumes`
+	if importedHasKey {
+		volumeInsert = `INSERT INTO volumes(id,label,path,volume_key,volume_guid,volume_serial,root_rel,total_size,file_count,scanned_at,order_index,group_id,icon) SELECT id,label,path,volume_key,volume_guid,volume_serial,root_rel,total_size,file_count,scanned_at,order_index,group_id,icon FROM imported.volumes`
+	}
 	statements := []string{
 		`INSERT INTO library_groups(id,name,order_index,icon) SELECT id,name,order_index,icon FROM imported.library_groups`,
-		`INSERT INTO volumes(id,label,path,total_size,file_count,scanned_at,order_index,group_id,icon) SELECT id,label,path,total_size,file_count,scanned_at,order_index,group_id,icon FROM imported.volumes`,
+		volumeInsert,
 		`INSERT INTO folders(id,volume_id,name,path,parent_path) SELECT id,volume_id,name,path,parent_path FROM imported.folders`,
 		`INSERT INTO files(id,volume_id,name,path,size,modified,extension) SELECT id,volume_id,name,path,size,` + modifiedAsUnix + `,extension FROM imported.files`,
 		`INSERT INTO scan_exclusions(id,pattern,enabled) SELECT id,pattern,enabled FROM imported.scan_exclusions`,
@@ -495,7 +483,12 @@ func importDatabaseFile(db *sql.DB, path string, report reportFunc) error {
 		}
 	}
 	report("Saving", -1)
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	report("Identifying connected drives", -1)
+	bindLegacyVolumes(db, report)
+	return nil
 }
 
 func (a *App) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -697,19 +690,36 @@ func (a *App) handleGroups(w http.ResponseWriter, r *http.Request) {
 func (a *App) handleVolumes(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		rows, err := a.db.Query(`SELECT id,label,path,total_size,file_count,scanned_at,order_index,group_id,icon FROM volumes ORDER BY order_index,id`)
+		rows, err := a.db.Query(`SELECT id,label,path,total_size,file_count,scanned_at,order_index,group_id,icon,volume_key,volume_guid,volume_serial,root_rel FROM volumes ORDER BY order_index,id`)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		defer rows.Close()
 		out := []Volume{}
+		records := []volumeRecord{}
 		for rows.Next() {
 			var v Volume
-			if rows.Scan(&v.ID, &v.Label, &v.Path, &v.TotalSize, &v.FileCount, &v.ScannedAt, &v.OrderIndex, &v.GroupID, &v.Icon) == nil {
+			var rec volumeRecord
+			if rows.Scan(&v.ID, &v.Label, &v.Path, &v.TotalSize, &v.FileCount, &v.ScannedAt, &v.OrderIndex, &v.GroupID, &v.Icon, &rec.Key, &rec.GUID, &rec.Serial, &rec.Rel) == nil {
+				rec.ID, rec.Label, rec.Path = v.ID, v.Label, v.Path
 				out = append(out, v)
+				records = append(records, rec)
 			}
 		}
+		rows.Close()
+		if r.URL.Query().Get("refresh") == "1" {
+			forgetVolumeStatus()
+		}
+		var wg sync.WaitGroup
+		for i := range out {
+			out[i].Identity = strings.SplitN(records[i].Key, ":", 2)[0]
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				out[i].Status, out[i].CurrentPath = cachedVolumeStatus(records[i])
+			}(i)
+		}
+		wg.Wait()
 		jsonOut(w, out)
 	case http.MethodPost:
 		var req struct {
@@ -725,22 +735,17 @@ func (a *App) handleVolumes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), 400)
 			return
 		}
-		label := strings.TrimSpace(req.Label)
-		if label == "" {
-			label = filepath.Base(strings.TrimRight(p, string(os.PathSeparator)))
-			if label == "" {
-				label = p
-			}
+		if _, ok := existingDirPath(p); !ok {
+			http.Error(w, "directory is not accessible", 400)
+			return
 		}
-		res, err := a.db.Exec(`INSERT INTO volumes(label,path,order_index) VALUES(?,?,(SELECT COALESCE(MAX(order_index),-1)+1 FROM volumes)) ON CONFLICT(path) DO UPDATE SET label=excluded.label`, label, p)
+		id, err := resolveScanVolume(a.db, p, req.Label)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
-		id, _ := res.LastInsertId()
-		if id == 0 {
-			_ = a.db.QueryRow(`SELECT id FROM volumes WHERE path=?`, p).Scan(&id)
-		}
+		var label string
+		_ = a.db.QueryRow(`SELECT label FROM volumes WHERE id=?`, id).Scan(&label)
 		jsonOut(w, map[string]any{"id": id, "path": p, "label": label})
 	default:
 		http.Error(w, "method not allowed", 405)
@@ -902,13 +907,30 @@ func (a *App) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method not allowed", 405)
 			return
 		}
+		var req struct {
+			Force bool   `json:"force"`
+			Path  string `json:"path"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
 		var p string
-		if err = a.db.QueryRow(`SELECT path FROM volumes WHERE id=?`, id).Scan(&p); err != nil {
-			http.Error(w, "volume not found", 404)
+		var verr *volumeError
+		if strings.TrimSpace(req.Path) != "" {
+			p, verr = rescanAt(a.db, id, strings.TrimSpace(req.Path), req.Force)
+		} else {
+			p, verr = rescanLocation(a.db, id, req.Force)
+		}
+		if verr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(verr.Status)
+			_ = json.NewEncoder(w).Encode(verr)
+			return
+		}
+		if _, err := a.db.Exec(`UPDATE volumes SET path=? WHERE id=?`, p, id); err != nil {
+			http.Error(w, err.Error(), 500)
 			return
 		}
 		a.startScan(id, p)
-		jsonOut(w, map[string]any{"ok": true})
+		jsonOut(w, map[string]any{"ok": true, "path": p})
 	default:
 		http.NotFound(w, r)
 	}
@@ -937,20 +959,13 @@ func (a *App) handleScan(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "directory is not accessible", 400)
 		return
 	}
-	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = filepath.Base(strings.TrimRight(p, string(os.PathSeparator)))
-		if label == "" {
-			label = p
-		}
-	}
-	_, err = a.db.Exec(`INSERT INTO volumes(label,path,order_index) VALUES(?,?,(SELECT COALESCE(MAX(order_index),-1)+1 FROM volumes)) ON CONFLICT(path) DO UPDATE SET label=excluded.label`, label, p)
+	id, err := resolveScanVolume(a.db, p, req.Label)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	var id int64
-	_ = a.db.QueryRow(`SELECT id FROM volumes WHERE path=?`, p).Scan(&id)
+	var label string
+	_ = a.db.QueryRow(`SELECT label FROM volumes WHERE id=?`, id).Scan(&label)
 	a.startScan(id, p)
 	jsonOut(w, map[string]any{"id": id, "label": label, "path": p})
 }
@@ -1092,6 +1107,7 @@ func (a *App) scanDirectory(s *ScanState) {
 			s.Message = "Scan finished with errors"
 		}
 	})
+	tidyAfterScan(a.db)
 }
 
 func (a *App) clearCountCache() {
@@ -1317,7 +1333,8 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 	if ok && now.Before(cached.expires) {
 		total = cached.total
 	} else {
-		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause, args...).Scan(&total); err != nil {
+		// Counting stops one past the cap, so broad searches don't walk every match.
+		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM (SELECT 1 FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause+` LIMIT `+strconv.Itoa(countCap+1)+`)`, args...).Scan(&total); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
 		}
@@ -1343,8 +1360,16 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 			out = append(out, f)
 		}
 	}
-	jsonOut(w, map[string]any{"files": out, "total": total, "limit": limit, "offset": offset})
+	capped := total > countCap
+	if capped {
+		total = countCap
+	}
+	jsonOut(w, map[string]any{"files": out, "total": total, "capped": capped, "limit": limit, "offset": offset})
 }
+
+// countCap is the largest exact result count reported; beyond it the page
+// shows "10,000+" and paging continues while full pages keep arriving.
+const countCap = 10000
 
 // ftsQuery splits the search into the same tokens the unicode61 tokenizer
 // produces (letters, numbers, private-use characters) and prefix-matches each
@@ -1407,6 +1432,41 @@ func (a *App) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, map[string]any{"path": p, "parent": parent, "entries": out})
 }
+// handleVolumeName returns the filesystem volume name of the drive that holds
+// path, which may be any folder inside the drive.
+func (a *App) handleVolumeName(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", 405)
+		return
+	}
+	p := strings.TrimSpace(r.URL.Query().Get("path"))
+	if p == "" {
+		http.Error(w, "choose a drive or folder first", 400)
+		return
+	}
+	if runtime.GOOS != "windows" {
+		http.Error(w, "volume names are only available on Windows drives", 400)
+		return
+	}
+	type result struct {
+		name, mount string
+		ok          bool
+	}
+	res, done := withTimeout(5*time.Second, func() result {
+		n, m, ok := volumeLabelAt(filepath.Clean(p))
+		return result{n, m, ok}
+	})
+	if !done {
+		http.Error(w, "the drive did not respond", 504)
+		return
+	}
+	if !res.ok {
+		http.Error(w, "could not read the volume name of this drive", 400)
+		return
+	}
+	jsonOut(w, map[string]string{"name": res.name, "root": res.mount})
+}
+
 func windowsRoots() any {
 	roots := []map[string]string{}
 	for c := 'A'; c <= 'Z'; c++ {
@@ -1422,7 +1482,7 @@ func logging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		next.ServeHTTP(w, r)
-		if r.URL.Path != "/logs" && r.URL.Path != "/api/logs" && r.URL.Path != "/api/database/progress" {
+		if r.URL.Path != "/logs" && r.URL.Path != "/api/logs" && r.URL.Path != "/api/database/progress" && r.URL.Path != "/api/upgrade" {
 			log.Printf("%s %s %s", r.Method, r.URL.Path, time.Since(start))
 		}
 	})

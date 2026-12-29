@@ -3,11 +3,21 @@ package main
 import (
 	"database/sql"
 	"log"
+	"strconv"
+	"time"
 )
 
 // schemaVersion 2 stores modification times as Unix seconds, drops the
 // file-name index, and builds the search index without token positions.
-const schemaVersion = 2
+// schemaVersion 3 identifies volumes by filesystem instead of drive path.
+const (
+	compactSchemaVersion = 2
+	schemaVersion        = 3
+)
+
+// copyChunk is the number of row ids copied per statement during an upgrade,
+// so progress can be reported while a large catalogue is rewritten.
+const copyChunk = 50000
 
 // modifiedAsUnix converts a modified value from any catalogue version: older
 // catalogues stored RFC 3339 text, newer ones store Unix seconds.
@@ -26,7 +36,7 @@ const filesTable = `CREATE TABLE IF NOT EXISTS files (
 
 // compactSchema upgrades older catalogues in place and reports whether it did,
 // so the caller can repack the container to return the freed space.
-func compactSchema(db *sql.DB) (bool, error) {
+func compactSchema(db *sql.DB, report reportFunc) (bool, error) {
 	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_folders_path;
 CREATE INDEX IF NOT EXISTS idx_files_volume ON files(volume_id);
 CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
@@ -37,7 +47,7 @@ CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extensi
 	if err := db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil {
 		return false, err
 	}
-	if version >= schemaVersion {
+	if version >= compactSchemaVersion {
 		reclaim(db)
 		return false, nil
 	}
@@ -54,22 +64,56 @@ DROP TABLE IF EXISTS files_fts;
 DROP INDEX IF EXISTS idx_files_name;
 DROP INDEX IF EXISTS idx_files_volume;
 ALTER TABLE files RENAME TO files_old;
-` + filesTable + `
-INSERT INTO files(id,volume_id,name,path,size,modified,extension)
- SELECT id,volume_id,name,path,size,` + modifiedAsUnix + `,extension FROM files_old;
-DROP TABLE files_old;
+` + filesTable); err != nil {
+		return false, err
+	}
+	var lo, hi sql.NullInt64
+	if err = tx.QueryRow(`SELECT MIN(id),MAX(id) FROM files_old`).Scan(&lo, &hi); err != nil {
+		return false, err
+	}
+	if err = copyInChunks(tx, lo, hi, "Rewriting file records", report, 0, 60,
+		`INSERT INTO files(id,volume_id,name,path,size,modified,extension)
+ SELECT id,volume_id,name,path,size,`+modifiedAsUnix+`,extension FROM files_old WHERE id>=? AND id<?`); err != nil {
+		return false, err
+	}
+	report("Rebuilding indexes", 60)
+	if _, err = tx.Exec(`DROP TABLE files_old;
 CREATE INDEX idx_files_volume ON files(volume_id);
 CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
 CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension);
-` + ftsSchema + `
-INSERT INTO files_fts(files_fts) VALUES('rebuild');
-PRAGMA user_version=2;`); err != nil {
+` + ftsSchema); err != nil {
 		return false, err
 	}
+	// Filling the external-content index row range by row range is equivalent
+	// to its 'rebuild' command, but reports progress.
+	if err = copyInChunks(tx, lo, hi, "Rebuilding search index", report, 70, 98,
+		`INSERT INTO files_fts(rowid,path) SELECT id,path FROM files WHERE id>=? AND id<?`); err != nil {
+		return false, err
+	}
+	if _, err = tx.Exec(`PRAGMA user_version=` + strconv.Itoa(compactSchemaVersion)); err != nil {
+		return false, err
+	}
+	report("Saving", 99)
 	if err = tx.Commit(); err != nil {
 		return false, err
 	}
 	return true, nil
+}
+
+// copyInChunks runs query for consecutive id ranges [start,end) covering
+// lo..hi, reporting progress between percent from and to.
+func copyInChunks(tx *sql.Tx, lo, hi sql.NullInt64, stage string, report reportFunc, from, to int, query string) error {
+	if !lo.Valid {
+		return nil
+	}
+	span := hi.Int64 - lo.Int64 + 1
+	for start := lo.Int64; start <= hi.Int64; start += copyChunk {
+		report(stage, from+int(int64(to-from)*(start-lo.Int64)/span))
+		if _, err := tx.Exec(query, start, start+copyChunk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // reclaim checkpoints the compressed container. Its allocator reuses freed blocks;
@@ -82,6 +126,31 @@ func reclaim(db *sql.DB) {
 	}
 	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		log.Printf("Could not compact the database: %v", err)
+	}
+}
+
+// tidyAfterScan merges the search index segments a scan leaves behind and
+// refreshes planner statistics. The catalogue has a single connection, so the
+// index is merged in small steps with pauses between them: browsing requests
+// run in those gaps instead of waiting for one long 'optimize'.
+func tidyAfterScan(db *sql.DB) {
+	for step := 0; step < 2000; step++ {
+		var before, after int64
+		if db.QueryRow(`SELECT total_changes()`).Scan(&before) != nil {
+			break
+		}
+		if _, err := db.Exec(`INSERT INTO files_fts(files_fts,rank) VALUES('merge',200)`); err != nil {
+			log.Printf("Could not tidy the search index: %v", err)
+			break
+		}
+		// FTS5 reports a merge that found nothing to do as fewer than two changes.
+		if db.QueryRow(`SELECT total_changes()`).Scan(&after) != nil || after-before < 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if _, err := db.Exec(`PRAGMA optimize`); err != nil {
+		log.Printf("Could not refresh query statistics: %v", err)
 	}
 }
 
