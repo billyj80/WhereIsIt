@@ -1,0 +1,32 @@
+services:
+  whereisit:
+    build: .
+    container_name: whereisit
+    ports:
+      - "1011:8080"
+    environment:
+      PORT: "8080"
+      # Sign-in account. Set WHEREISIT_PASSWORD in a .env file.
+      WHEREISIT_USER: "${WHEREISIT_USER:-admin}"
+      WHEREISIT_PASSWORD: "${WHEREISIT_PASSWORD:-password}"
+      # Set to "true" to get back in if HTTPS-only mode locks you out.
+      ALLOW_HTTP: "false"
+      DB_PATH: "/data/catalog.db"
+      AUTO_OPEN: "false"
+      # Match these to the owner/group that can read your ZimaOS media folders.
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+    volumes:
+      # Persistent application database and settings.
+      - /DATA/AppData/whereisit/db:/data
+      # Host media folder -> stable path inside the container (read-only).
+      # Set MEDIA_PATH in a .env file or replace /mnt/media with your ZimaOS path.
+      - "${MEDIA_PATH:-/DATA/.media}:/media:ro"
+      # Add one line per additional host folder, choosing a unique container path:
+      # - "/DATA/Movies:/media/movies:ro"
+      # - "/DATA/TV:/media/tv:ro"
+      # - "/mnt/backup:/media/backup:ro"
+    restart: unless-stopped
+
+volumes:
+  whereisit_data:
