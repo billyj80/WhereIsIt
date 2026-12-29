@@ -98,6 +98,7 @@ type FileRow struct {
 	ID       int64  `json:"id"`
 	Name     string `json:"name"`
 	Volume   string `json:"volume"`
+	VolumeID int64  `json:"volumeId"`
 	Path     string `json:"path"`
 	Size     int64  `json:"size"`
 	Modified string `json:"modified"`
@@ -1345,7 +1346,7 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 		a.countCache[countKey] = countCacheEntry{total: total, expires: now.Add(30 * time.Second)}
 		a.countMu.Unlock()
 	}
-	query := `SELECT f.id,f.name,v.label,f.path,f.size,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + clause + ` ORDER BY ` + orderExpr + ` ` + order + ` LIMIT ? OFFSET ?`
+	query := `SELECT f.id,f.name,v.label,f.volume_id,f.path,f.size,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + clause + ` ORDER BY ` + orderExpr + ` ` + order + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
 	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
@@ -1356,7 +1357,7 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 	out := []FileRow{}
 	for rows.Next() {
 		var f FileRow
-		if rows.Scan(&f.ID, &f.Name, &f.Volume, &f.Path, &f.Size, &f.Modified) == nil {
+		if rows.Scan(&f.ID, &f.Name, &f.Volume, &f.VolumeID, &f.Path, &f.Size, &f.Modified) == nil {
 			out = append(out, f)
 		}
 	}
