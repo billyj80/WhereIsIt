@@ -1284,13 +1284,13 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	clause := strings.Join(where, " AND ")
 	var total int
-	if err := a.db.QueryRow(`SELECT COUNT(*) FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause, args...).Scan(&total); err != nil {
+	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause, args...).Scan(&total); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	query := `SELECT f.id,f.name,v.label,f.path,f.size,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + clause + ` ORDER BY ` + orderExpr + ` ` + order + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)
-	rows, err := a.db.Query(query, args...)
+	rows, err := a.db.QueryContext(r.Context(), query, args...)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
