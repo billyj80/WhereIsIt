@@ -53,10 +53,17 @@ func (b *safeLogBuffer) String() string {
 }
 
 type App struct {
-	dbPath string
-	db     *sql.DB
-	mu     sync.Mutex
-	scans  map[int64]*ScanState
+	dbPath     string
+	db         *sql.DB
+	mu         sync.Mutex
+	scans      map[int64]*ScanState
+	countMu    sync.RWMutex
+	countCache map[string]countCacheEntry
+}
+
+type countCacheEntry struct {
+	total   int
+	expires time.Time
 }
 
 type ScanState struct {
@@ -233,7 +240,9 @@ CREATE TABLE IF NOT EXISTS folders (
  path TEXT NOT NULL,
  parent_path TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_folders_volume_parent ON folders(volume_id,parent_path);
+CREATE INDEX IF NOT EXISTS idx_folders_volume_parent ON folders(volume_id,parent_path,name);
+CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
+CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension);
 CREATE TABLE IF NOT EXISTS scan_exclusions (
  id INTEGER PRIMARY KEY, pattern TEXT NOT NULL UNIQUE,
  enabled INTEGER NOT NULL DEFAULT 1
@@ -411,6 +420,7 @@ func (a *App) handleDatabaseImport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Import failed: "+err.Error(), 400)
 		return
 	}
+	a.clearCountCache()
 	jsonOut(w, map[string]any{"ok": true, "message": "Database imported successfully."})
 }
 
@@ -878,6 +888,9 @@ func (a *App) handleVolumeActions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, err = a.db.Exec(`DELETE FROM volumes WHERE id=?`, id)
+		if err == nil {
+			a.clearCountCache()
+		}
 		reclaim(a.db)
 		if err != nil {
 			http.Error(w, err.Error(), 500)
@@ -1069,6 +1082,7 @@ func (a *App) scanDirectory(s *ScanState) {
 		a.updateScan(s, func() { s.Message = walkErr.Error(); s.Errors++ })
 	}
 	_, _ = a.db.Exec(`UPDATE volumes SET total_size=?,file_count=(SELECT COUNT(*) FROM files WHERE volume_id=?),scanned_at=? WHERE id=?`, total, s.VolumeID, time.Now().Format(time.RFC3339), s.VolumeID)
+	a.clearCountCache()
 	reclaim(a.db)
 	a.updateScan(s, func() {
 		s.Done = true
@@ -1078,6 +1092,12 @@ func (a *App) scanDirectory(s *ScanState) {
 			s.Message = "Scan finished with errors"
 		}
 	})
+}
+
+func (a *App) clearCountCache() {
+	a.countMu.Lock()
+	a.countCache = make(map[string]countCacheEntry)
+	a.countMu.Unlock()
 }
 
 func (a *App) updateScan(s *ScanState, fn func()) { a.mu.Lock(); fn(); a.mu.Unlock() }
@@ -1264,12 +1284,17 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 		args = append(args, vol)
 	}
 	if folder != "" && q == "" {
-		// Browsing a folder shows its immediate files. A search, however,
-		// searches the entire selected volume (or all volumes) recursively.
-		normalizedFolder := strings.TrimRight(strings.ReplaceAll(folder, `\`, `/`), "/") + "/"
-		// Compared exactly, not with LIKE: case matters, and _ and % are ordinary characters.
-		where = append(where, "substr(replace(f.path, char(92), '/'), 1, length(?)) = ? AND instr(substr(replace(f.path, char(92), '/'), length(?) + 1), '/') = 0")
-		args = append(args, normalizedFolder, normalizedFolder, normalizedFolder)
+		// Use an indexed path range instead of applying REPLACE/SUBSTR to every
+		// row. The final separator test keeps the listing to immediate children.
+		trimmed := strings.TrimRight(folder, `/\`)
+		sep := "/"
+		if strings.Contains(folder, `\`) {
+			sep = `\`
+		}
+		prefix := trimmed + sep
+		upper := prefix[:len(prefix)-1] + string(prefix[len(prefix)-1]+1)
+		where = append(where, "f.path>=? AND f.path<? AND instr(substr(f.path,length(?)+1),'/')=0 AND instr(substr(f.path,length(?)+1),char(92))=0")
+		args = append(args, prefix, upper, prefix, prefix)
 	}
 	if kind != "" && kind != "all" {
 		exts := typeExtensions(kind)
@@ -1284,9 +1309,24 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 	}
 	clause := strings.Join(where, " AND ")
 	var total int
-	if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause, args...).Scan(&total); err != nil {
-		http.Error(w, err.Error(), 500)
-		return
+	countKey := clause + "|" + fmt.Sprint(args)
+	now := time.Now()
+	a.countMu.RLock()
+	cached, ok := a.countCache[countKey]
+	a.countMu.RUnlock()
+	if ok && now.Before(cached.expires) {
+		total = cached.total
+	} else {
+		if err := a.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM files f JOIN volumes v ON v.id=f.volume_id WHERE `+clause, args...).Scan(&total); err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		a.countMu.Lock()
+		if a.countCache == nil {
+			a.countCache = make(map[string]countCacheEntry)
+		}
+		a.countCache[countKey] = countCacheEntry{total: total, expires: now.Add(30 * time.Second)}
+		a.countMu.Unlock()
 	}
 	query := `SELECT f.id,f.name,v.label,f.path,f.size,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + clause + ` ORDER BY ` + orderExpr + ` ` + order + ` LIMIT ? OFFSET ?`
 	args = append(args, limit, offset)

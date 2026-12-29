@@ -27,9 +27,10 @@ const filesTable = `CREATE TABLE IF NOT EXISTS files (
 // compactSchema upgrades older catalogues in place and reports whether it did,
 // so the caller can repack the container to return the freed space.
 func compactSchema(db *sql.DB) (bool, error) {
-	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_files_volume_path;
-DROP INDEX IF EXISTS idx_folders_path;
-CREATE INDEX IF NOT EXISTS idx_files_volume ON files(volume_id)`); err != nil {
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_folders_path;
+CREATE INDEX IF NOT EXISTS idx_files_volume ON files(volume_id);
+CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
+CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension)`); err != nil {
 		return false, err
 	}
 	var version int
@@ -58,6 +59,8 @@ INSERT INTO files(id,volume_id,name,path,size,modified,extension)
  SELECT id,volume_id,name,path,size,` + modifiedAsUnix + `,extension FROM files_old;
 DROP TABLE files_old;
 CREATE INDEX idx_files_volume ON files(volume_id);
+CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
+CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension);
 ` + ftsSchema + `
 INSERT INTO files_fts(files_fts) VALUES('rebuild');
 PRAGMA user_version=2;`); err != nil {
