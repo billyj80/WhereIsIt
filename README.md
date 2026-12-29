@@ -1,5 +1,7 @@
 # WhereIsIt
 
+![WhereIsIt dashboard](https://raw.githubusercontent.com/billyj80/WhereIsIt/main/dashboard.png)
+
 A lightweight offline file catalogue. The scanner records file metadata only; it never copies, moves, or modifies source files.
 
 ## Build on Windows (native desktop app)
@@ -152,6 +154,87 @@ persistent database volume. Back it up before upgrades or database imports.
 For a Windows-hosted Docker deployment, set `MEDIA_PATH` to the Windows host folder
 and use a Docker Desktop-compatible bind mount. This does not affect the native
 Windows desktop application.
+
+## Deploy on ZimaOS
+
+A ZimaOS-ready Compose file is included as `docker-compose_zimaos.yml`. It uses the
+published image from GitHub Container Registry, so ZimaOS does not need to build the
+application from source.
+
+### 1. Prepare the host folders
+
+The supplied Compose file stores the catalogue database in
+`/DATA/AppData/whereisit/db` and mounts `/DATA/.media` into the container as `/media`.
+
+Create the database folder if it does not already exist:
+
+```bash
+mkdir -p /DATA/AppData/whereisit/db
+```
+
+Make sure the account configured by `PUID` and `PGID` can write to the database folder
+and read the media folders. The supplied defaults are `1000:1000`.
+
+### 2. Set a secure password
+
+Before deploying, edit `docker-compose_zimaos.yml` and replace the example
+`WHEREISIT_PASSWORD=password` with a strong, unique password. Keep
+`WHEREISIT_USER=admin` or change it to another username if preferred.
+
+The supplied configuration sets `ALLOW_HTTP=false`. If you intend to access WhereIsIt
+directly over ordinary HTTP on your local network, review the application's HTTP
+security setting before deployment. For HTTPS access, put it behind an HTTPS reverse
+proxy configured to send `X-Forwarded-Proto: https`.
+
+### 3. Deploy the Compose file in ZimaOS
+
+1. Open **ZimaOS → App Store → Custom Install** (the wording may vary by ZimaOS version).
+2. Choose the option to deploy an application using Docker Compose.
+3. Paste or import the contents of `docker-compose_zimaos.yml`.
+4. Deploy the application and wait for the container to start.
+
+The Compose file publishes container port `8080` on host port `9090`. Open:
+
+```text
+http://<ZimaOS-server-IP>:9090
+```
+
+Sign in with the username and password configured in the Compose file.
+
+### 4. Add folders to the WhereIsIt Library
+
+The host folder `/DATA/.media` is available inside the container as `/media`.
+In WhereIsIt, choose **Add volume**, browse under `/media`, select the folder to
+catalogue, and start the scan. Use the container path shown in the picker, not the
+ZimaOS host path.
+
+To index other locations, add additional bind mounts to the `volumes` section of
+`docker-compose_zimaos.yml`, giving each host folder a unique destination under
+`/media`, for example:
+
+```yaml
+      - source: /DATA/Movies
+        target: /media/movies
+        type: bind
+      - source: /DATA/TV
+        target: /media/tv
+        type: bind
+```
+
+Then redeploy the application. The new locations will be available in the folder
+picker. The supplied `/DATA/.media:/media` bind mount is read-write; if the catalogue
+only needs to scan files, consider making media mounts read-only by adding
+`read_only: true` to each mount (or using the equivalent read-only bind syntax).
+
+### 5. Persistent data and updates
+
+The database is stored on the host at `/DATA/AppData/whereisit/db`, so it remains
+available when the container is recreated or the image is updated. Back up this folder
+regularly, preferably while WhereIsIt is stopped.
+
+The image is `ghcr.io/billyj80/whereisit:latest`. To update, redeploy the Compose
+application after pulling the latest image. Do not delete the database folder when
+removing or reinstalling the container if you want to keep your catalogue.
 
 ## Notes
 
