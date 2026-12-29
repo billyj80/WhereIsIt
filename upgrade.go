@@ -166,6 +166,14 @@ func prepareCatalogue(dbPath string) (*sqlite.DB, error) {
 		db.Close()
 		return nil, err
 	}
+	if err := upgradeSearchTrigger(db.DB); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := ensureSortIndexes(db.DB, startup.report); err != nil {
+		db.Close()
+		return nil, err
+	}
 
 	startup.begin(4, "Upgrading volume identity")
 	if _, err := upgradeVolumeIdentity(db.DB, startup.report); err != nil {

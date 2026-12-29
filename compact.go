@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -100,6 +101,48 @@ CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extensi
 	return true, nil
 }
 
+// upgradeSearchTrigger replaces the search-index update trigger from earlier
+// versions, which fired on every update. Rescans update size and date in
+// place, and only a path change affects the search index.
+func upgradeSearchTrigger(db *sql.DB) error {
+	var sqlText string
+	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='files_au'`).Scan(&sqlText)
+	if err == sql.ErrNoRows || (err == nil && strings.Contains(sqlText, "UPDATE OF path")) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`DROP TRIGGER IF EXISTS files_au;` + ftsSchema)
+	return err
+}
+
+// sortIndexes let a whole volume be listed by size or date one page at a
+// time without sorting every file first. Name sorting is left out: folder
+// listings are small, and an index on names would add the most size.
+var sortIndexes = []struct{ name, columns string }{
+	{"idx_files_volume_size", "volume_id,size"},
+	{"idx_files_volume_modified", "volume_id,modified"},
+}
+
+func ensureSortIndexes(db *sql.DB, report reportFunc) error {
+	for i, ix := range sortIndexes {
+		var n int
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?`, ix.name).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			continue
+		}
+		log.Printf("Building sort index %s (one time only)...", ix.name)
+		report("Building sort indexes", i*100/len(sortIndexes))
+		if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ` + ix.name + ` ON files(` + ix.columns + `)`); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // copyInChunks runs query for consecutive id ranges [start,end) covering
 // lo..hi, reporting progress between percent from and to.
 func copyInChunks(tx *sql.Tx, lo, hi sql.NullInt64, stage string, report reportFunc, from, to int, query string) error {
@@ -164,7 +207,7 @@ END;
 CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
  INSERT INTO files_fts(files_fts,rowid,path) VALUES('delete',old.id,old.path);
 END;
-CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE OF path ON files BEGIN
  INSERT INTO files_fts(files_fts,rowid,path) VALUES('delete',old.id,old.path);
  INSERT INTO files_fts(rowid,path) VALUES(new.id,new.path);
 END;

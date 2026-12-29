@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"log"
 	"net"
 	"net/http"
@@ -71,6 +70,8 @@ type ScanState struct {
 	Path     string    `json:"path"`
 	Visited  int64     `json:"visited"`
 	Added    int64     `json:"added"`
+	Updated  int64     `json:"updated"`
+	Removed  int64     `json:"removed"`
 	Errors   int64     `json:"errors"`
 	Done     bool      `json:"done"`
 	Message  string    `json:"message"`
@@ -983,134 +984,6 @@ func (a *App) startScan(id int64, path string) {
 	go a.scanDirectory(s)
 }
 
-func (a *App) scanDirectory(s *ScanState) {
-	_, err := a.db.Exec(`DELETE FROM files WHERE volume_id=?`, s.VolumeID)
-	if err != nil {
-		a.updateScan(s, func() { s.Done = true; s.Message = err.Error() })
-		return
-	}
-	_, err = a.db.Exec(`DELETE FROM folders WHERE volume_id=?`, s.VolumeID)
-	if err != nil {
-		a.updateScan(s, func() { s.Done = true; s.Message = err.Error() })
-		return
-	}
-	exclusionRows, exErr := a.db.Query(`SELECT pattern FROM scan_exclusions WHERE enabled=1`)
-	if exErr != nil {
-		a.updateScan(s, func() { s.Done = true; s.Message = exErr.Error() })
-		return
-	}
-	exclusions := map[string]bool{}
-	for exclusionRows.Next() {
-		var pattern string
-		if exclusionRows.Scan(&pattern) == nil {
-			exclusions[strings.ToLower(pattern)] = true
-		}
-	}
-	exclusionRows.Close()
-	// A drive root (for example F:\) is the volume itself, not a folder
-	// inside the volume. Store its immediate directories at the top level so
-	// expanding the drive displays the folders found directly in F:\.
-	volumeName := filepath.VolumeName(s.Path)
-	isDriveRoot := runtime.GOOS == "windows" && volumeName != "" &&
-		filepath.Clean(s.Path) == filepath.Clean(volumeName+string(os.PathSeparator))
-	if !isDriveRoot {
-		rootName := filepath.Base(filepath.Clean(s.Path))
-		if rootName == "." || rootName == string(os.PathSeparator) || rootName == "" {
-			rootName = s.Path
-		}
-		if _, err = a.db.Exec(`INSERT INTO folders(volume_id,name,path,parent_path) VALUES(?,?,?,'')`, s.VolumeID, rootName, s.Path); err != nil {
-			a.updateScan(s, func() { s.Done = true; s.Message = err.Error() })
-			return
-		}
-	}
-	const batchSize = 500
-	tx, err := a.db.Begin()
-	if err != nil {
-		a.updateScan(s, func() { s.Done = true; s.Message = err.Error() })
-		return
-	}
-	stmt, err := tx.Prepare(`INSERT INTO files(volume_id,name,path,size,modified,extension) VALUES(?,?,?,?,?,?)`)
-	if err != nil {
-		_ = tx.Rollback()
-		a.updateScan(s, func() { s.Done = true; s.Message = err.Error() })
-		return
-	}
-	var batch int64
-	var total int64
-	walkErr := filepath.WalkDir(s.Path, func(path string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			a.updateScan(s, func() { s.Errors++ })
-			return nil
-		}
-		if d.IsDir() {
-			if path != s.Path && exclusions[strings.ToLower(d.Name())] {
-				return filepath.SkipDir
-			}
-			if path != s.Path {
-				parentPath := filepath.Dir(path)
-				if isDriveRoot && filepath.Clean(parentPath) == filepath.Clean(s.Path) {
-					parentPath = ""
-				}
-				_, e := tx.Exec(`INSERT INTO folders(volume_id,name,path,parent_path) VALUES(?,?,?,?)`, s.VolumeID, d.Name(), path, parentPath)
-				if e != nil {
-					a.updateScan(s, func() { s.Errors++ })
-				}
-			}
-			return nil
-		}
-		info, e := d.Info()
-		if e != nil {
-			a.updateScan(s, func() { s.Errors++ })
-			return nil
-		}
-		ext := strings.ToLower(filepath.Ext(d.Name()))
-		if _, e = stmt.Exec(s.VolumeID, d.Name(), path, info.Size(), info.ModTime().Unix(), ext); e != nil {
-			a.updateScan(s, func() { s.Errors++ })
-			return nil
-		}
-		batch++
-		total += info.Size()
-		a.updateScan(s, func() { s.Visited++; s.Added++; s.Message = "Indexing " + d.Name() })
-		if batch >= batchSize {
-			if e := tx.Commit(); e != nil {
-				return e
-			}
-			tx, e = a.db.Begin()
-			if e != nil {
-				return e
-			}
-			stmt.Close()
-			stmt, e = tx.Prepare(`INSERT INTO files(volume_id,name,path,size,modified,extension) VALUES(?,?,?,?,?,?)`)
-			if e != nil {
-				return e
-			}
-			batch = 0
-		}
-		return nil
-	})
-	stmt.Close()
-	if walkErr == nil {
-		walkErr = tx.Commit()
-	} else {
-		_ = tx.Rollback()
-	}
-	if walkErr != nil {
-		a.updateScan(s, func() { s.Message = walkErr.Error(); s.Errors++ })
-	}
-	_, _ = a.db.Exec(`UPDATE volumes SET total_size=?,file_count=(SELECT COUNT(*) FROM files WHERE volume_id=?),scanned_at=? WHERE id=?`, total, s.VolumeID, time.Now().Format(time.RFC3339), s.VolumeID)
-	a.clearCountCache()
-	reclaim(a.db)
-	a.updateScan(s, func() {
-		s.Done = true
-		if walkErr == nil {
-			s.Message = "Scan complete"
-		} else {
-			s.Message = "Scan finished with errors"
-		}
-	})
-	tidyAfterScan(a.db)
-}
-
 func (a *App) clearCountCache() {
 	a.countMu.Lock()
 	a.countCache = make(map[string]countCacheEntry)
@@ -1346,26 +1219,91 @@ func (a *App) handleFiles(w http.ResponseWriter, r *http.Request) {
 		a.countCache[countKey] = countCacheEntry{total: total, expires: now.Add(30 * time.Second)}
 		a.countMu.Unlock()
 	}
-	query := `SELECT f.id,f.name,v.label,f.volume_id,f.path,f.size,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + clause + ` ORDER BY ` + orderExpr + ` ` + order + ` LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
-	rows, err := a.db.QueryContext(r.Context(), query, args...)
+	// Folder listings and searches are small or driven by their own index; the
+	// unary + keeps the planner from walking a whole volume in sort order instead.
+	sortTerm := orderExpr
+	if folder != "" || q != "" {
+		sortTerm = "+" + orderExpr
+	}
+	// Keyset paging: "after" holds the sort value and id of the last row shown,
+	// so the next page starts there instead of counting past every earlier row.
+	pageClause, pageArgs, skip := clause, args, offset
+	if after := r.URL.Query().Get("after"); after != "" {
+		value, afterID, ok := decodeCursor(after, sortBy)
+		if !ok {
+			http.Error(w, "invalid page cursor", 400)
+			return
+		}
+		cmp, eq := ">", ">="
+		if order == "DESC" {
+			cmp, eq = "<", "<="
+		}
+		pageClause += " AND " + orderExpr + eq + "? AND (" + orderExpr + cmp + "? OR f.id" + cmp + "?)"
+		pageArgs = append(append([]any{}, args...), value, value, afterID)
+		skip = 0
+	}
+	query := `SELECT f.id,f.name,v.label,f.volume_id,f.path,f.size,f.modified,strftime('%Y-%m-%dT%H:%M:%SZ',f.modified,'unixepoch') FROM files f JOIN volumes v ON v.id=f.volume_id WHERE ` + pageClause + ` ORDER BY ` + sortTerm + ` ` + order + `,f.id ` + order + ` LIMIT ? OFFSET ?`
+	pageArgs = append(pageArgs, limit, skip)
+	rows, err := a.db.QueryContext(r.Context(), query, pageArgs...)
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	defer rows.Close()
 	out := []FileRow{}
+	var lastModified int64
 	for rows.Next() {
 		var f FileRow
-		if rows.Scan(&f.ID, &f.Name, &f.Volume, &f.VolumeID, &f.Path, &f.Size, &f.Modified) == nil {
+		var mod int64
+		if rows.Scan(&f.ID, &f.Name, &f.Volume, &f.VolumeID, &f.Path, &f.Size, &mod, &f.Modified) == nil {
 			out = append(out, f)
+			lastModified = mod
 		}
+	}
+	next := ""
+	if len(out) == limit {
+		last := out[len(out)-1]
+		value := map[string]any{"size": last.Size, "modified": lastModified, "path": last.Path, "volume": last.Volume}[sortBy]
+		if value == nil {
+			value = last.Name
+		}
+		b, _ := json.Marshal([]any{value, last.ID})
+		next = string(b)
 	}
 	capped := total > countCap
 	if capped {
 		total = countCap
 	}
-	jsonOut(w, map[string]any{"files": out, "total": total, "capped": capped, "limit": limit, "offset": offset})
+	jsonOut(w, map[string]any{"files": out, "total": total, "capped": capped, "limit": limit, "offset": offset, "next": next})
+}
+
+// decodeCursor reads a page cursor produced by handleFiles: the last row's
+// sort value (a number for size and date, text otherwise) and its id.
+func decodeCursor(s, sortBy string) (any, int64, bool) {
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var parts []any
+	if dec.Decode(&parts) != nil || len(parts) != 2 {
+		return nil, 0, false
+	}
+	idNum, ok := parts[1].(json.Number)
+	if !ok {
+		return nil, 0, false
+	}
+	id, err := idNum.Int64()
+	if err != nil {
+		return nil, 0, false
+	}
+	if sortBy == "size" || sortBy == "modified" {
+		n, ok := parts[0].(json.Number)
+		if !ok {
+			return nil, 0, false
+		}
+		v, err := n.Int64()
+		return v, id, err == nil
+	}
+	text, ok := parts[0].(string)
+	return text, id, ok
 }
 
 // countCap is the largest exact result count reported; beyond it the page
@@ -1433,6 +1371,7 @@ func (a *App) handleBrowse(w http.ResponseWriter, r *http.Request) {
 	}
 	jsonOut(w, map[string]any{"path": p, "parent": parent, "entries": out})
 }
+
 // handleVolumeName returns the filesystem volume name of the drive that holds
 // path, which may be any folder inside the drive.
 func (a *App) handleVolumeName(w http.ResponseWriter, r *http.Request) {
