@@ -1,0 +1,35 @@
+services:
+  whereisit:
+    container_name: whereisit
+    environment:
+      - PORT=8080
+      - WHEREISIT_USER=admin
+      - WHEREISIT_PASSWORD=password
+      - ALLOW_HTTP=false
+      - DB_PATH=/data/catalog.db
+      - AUTO_OPEN=false
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+    image: ghcr.io/billyj80/whereisit:latest
+    network_mode: bridge
+    ports:
+      - 9090:8080
+    restart: unless-stopped
+    volumes:
+      - source: /DATA/AppData/whereisit/db
+        target: /data
+        type: bind
+      - source: /DATA/.media
+        target: /media
+        type: bind
+x-casaos:
+  hostname: ""
+  icon: https://raw.githubusercontent.com/billyj80/WhereIsIt/refs/heads/main/assets/zima_icon.svg
+  id: where.is.it
+  index: /
+  main: whereisit
+  port_map: "9090"
+  scheme: http
+  title:
+    custom: WhereIsIt?
+name: whereisit
