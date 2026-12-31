@@ -7,7 +7,7 @@ A lightweight offline file catalogue. The scanner records file metadata only; it
 ## Build on Windows (native desktop app)
 
 The Windows build opens WhereIsIt in its own desktop window (WebView2), rather than
-opening a browser. The normal application console is hidden; use the **Logs** button
+opening a browser. The normal application console is hidden; use **Settings → Library → Logs**
 to open the separate log window.
 
 ### 1. Install the prerequisites
@@ -127,7 +127,7 @@ native Windows build or its drive-letter handling.
    docker compose up --build -d
    ```
 
-3. Open `http://<ZimaOS-server>:8080`. Choose **Add volume** in the Library, browse to
+3. Open `http://<ZimaOS-server>:8080`. Choose **Scan New Drive / Folder** in the Library, browse to
    `/media` (the container-side path), select the folder to index, and start the scan.
    Do not enter the host path in the app; the app can only see paths mounted into Docker.
 
@@ -204,7 +204,7 @@ Sign in with the username and password configured in the Compose file.
 ### 4. Add folders to the WhereIsIt Library
 
 The host folder `/DATA/.media` is available inside the container as `/media`.
-In WhereIsIt, choose **Add volume**, browse under `/media`, select the folder to
+In WhereIsIt, choose **Scan New Drive / Folder**, browse under `/media`, select the folder to
 catalogue, and start the scan. Use the container path shown in the picker, not the
 ZimaOS host path.
 
@@ -245,6 +245,51 @@ removing or reinstalling the container if you want to keep your catalogue.
 - FTS5 availability is checked implicitly by creating the FTS virtual table at startup.
 
 
+## What's new
+
+**2.1:** a mobile view, and the search clear (✕) button now stays hidden while the box is empty.
+
+## Mobile view (new in 2.1)
+
+At 700px wide or narrower (including a narrowed desktop window):
+
+- The 3-dash button to the left of search opens the library panel. Tap outside it, choose a volume or folder, or start a new scan to close it.
+- All volumes, Refresh and Settings sit on a second row under search.
+- The list shows file names only. **Show details** brings back the other columns, and the choice is remembered.
+
+**2.0:** smaller catalogues, database clean-up, scan control and folder exclusions, typo-tolerant search, drive health details, and more flexible lists and panes. Details are below.
+
+## Scanning
+
+- **Stop** ends a scan and keeps the files checked so far searchable. Rescan later to finish. If the drive letter or scan folder changed since the last scan, old and new entries can appear side by side until a rescan completes.
+- Tick folders in the picker to exclude them. Ticks are remembered for each volume and included in backups.
+- Default exclusions: `$RECYCLE.BIN`, `.trash`, `bin`, `desktop.ini`, `dev`, `proc`, `sys` and `System Volume Information`. Rules containing a dot also skip matching files.
+- Excluded items already catalogued are removed at the next completed rescan. Files on your drives are not touched.
+- **Folders read at once** (1, 2, 4, 8 or 16; default 2) controls how many folders are scanned concurrently.
+
+## Search
+
+If a search finds nothing as typed, close spellings are tried and **(close matches)** appears beside the file count. Words need at least 4 letters, numbers are not corrected, one typo is allowed in words of 4–7 letters and two in longer ones, and the first letter matters.
+
+## Lists and panes
+
+- Drag column headings to reorder them, drag their right edges to resize them, and use **Reset columns** to restore the defaults.
+- Click a file row for its details and **Copy full path**.
+- Drag the divider to resize the left pane; double-click it to reset.
+- The Refresh button reloads the library and file list. It does not rescan drives.
+
+## Drive health
+
+Each volume shows its last completed scan, free space at that scan, and an amber warning after 6 months. Older volumes need a rescan to record free space. Hide these with **Settings → Appearance → Hide drive health details**.
+
+## Database size and maintenance
+
+In **Settings → Library** (the size also shows at the bottom of the left pane):
+
+- **Clean up and shrink database** saves a backup, removes excluded items without a rescan, checks the database and shrinks it.
+- **Store each path once** saves a backup, then converts the catalogue straight away to make it smaller. Sorting by path may be slower.
+- **Low memory mode** uses a smaller database cache; browsing and searching may be slower. It applies immediately and to all users. Once used, it overrides `-low-memory` and `LOW_MEMORY`.
+
 ## WhereIsIt-style folder catalogue
 
 WhereIsIt stores folders separately from files. Scans now catalogue directory entries
@@ -266,7 +311,7 @@ You can change the order of drives and folders shown under **LIBRARY** by draggi
 
 ## Library groups
 
-Volumes can be organized into custom groups in the Library (for example **CD**, **HDD**, and **SSD**). Use the folder-plus button beside the LIBRARY heading to create a group. Rename or delete groups with the controls shown on each group heading. Drag a volume onto a group to move it, or drag it onto another volume to reorder it. Deleting a group keeps its volumes and returns them to the ungrouped section. Group membership and volume ordering are stored in the SQLite catalogue and survive restarts. Existing catalogues are upgraded automatically when WhereIsIt starts.
+Volumes can be organized into custom groups in the Library (for example **CD**, **HDD**, and **SSD**). Use the folder-plus button beside the LIBRARY heading to create a group. Rename or delete groups with the controls shown on each group heading. Drag a volume onto a group to move it, or drag it onto another volume to reorder it. Drag a group header onto another group to rearrange groups ("Ungrouped" stays in place). Click a header to collapse it, or use **Collapse all** / **Expand all**; the state is remembered. Deleting a group keeps its volumes and returns them to the ungrouped section. Group membership and volume ordering are stored in the SQLite catalogue and survive restarts. Existing catalogues are upgraded automatically when WhereIsIt starts.
 
 ## Library icons
 
@@ -287,7 +332,7 @@ Icon choices are saved in the catalogue database and remain in place after resta
 
 The live catalogue is stored in a page-compressed SQLite container (Zstandard). On first launch after upgrading, an existing plain `catalog.db` is checkpointed and converted automatically; the original is retained beside it as `catalog.db.pre-compression.bak`. Keep this backup until you have confirmed the upgraded catalogue works. The compressed live database must be accessed through WhereIsIt, not opened directly by a generic SQLite viewer. The app uses WAL mode; the main catalogue remains compressed, while the transient `-wal` file contains pending page images until SQLite checkpoints it.
 
-WhereIsIt includes **Export DB** and **Import DB** in the top toolbar. Export creates a portable, gzip-compressed `whereisit-backup.db.gz` SQLite backup containing the indexed catalogue, Library groups, volume settings/order/icons, and scan-exclusion rules. Import replaces those catalogue records in the destination instance; it does not copy the original files being catalogued.
+WhereIsIt includes **Export DB** and **Import DB** in **Settings → Library**. Export creates a portable, gzip-compressed `whereisit-backup.db.gz` SQLite backup containing the indexed catalogue, Library groups, volume settings/order/icons, and scan-exclusion rules. Import replaces those catalogue records in the destination instance; it does not copy the original files being catalogued.
 
 To move a catalogue to Docker:
 1. Open the current WhereIsIt instance and choose **Export DB**.
