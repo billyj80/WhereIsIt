@@ -202,7 +202,7 @@ func matchCatalogue(db *sql.DB, v volumeRecord, candidate string) catalogueMatch
 		start := lo.Int64 + (hi.Int64-lo.Int64)*int64(i)/samples
 		var id, size int64
 		var p string
-		if db.QueryRow(`SELECT id,path,size FROM files WHERE volume_id=? AND id>=? ORDER BY id LIMIT 1`, v.ID, start).Scan(&id, &p, &size) != nil || seen[id] {
+		if db.QueryRow(`SELECT id,path,size FROM `+filesSource(db)+` WHERE volume_id=? AND id>=? ORDER BY id LIMIT 1`, v.ID, start).Scan(&id, &p, &size) != nil || seen[id] {
 			continue
 		}
 		seen[id] = true

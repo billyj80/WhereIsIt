@@ -2,7 +2,9 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,9 +25,23 @@ import (
 const (
 	flushFiles = 2000
 	flushDirs  = 256
+
+	// Folders read at once. The default is low because a spinning disk can
+	// get slower when asked for many at the same time.
+	defaultWorkers = 2
+	maxWorkers     = 32
 )
 
+func clampWorkers(n int) int {
+	if n <= 0 {
+		return defaultWorkers
+	}
+	return min(n, maxWorkers)
+}
+
 var pathSep = string(os.PathSeparator)
+
+var errScanStopped = errors.New("scan stopped by the user")
 
 type scannedFile struct {
 	path       string
@@ -49,10 +65,12 @@ type scanRun struct {
 	s           *ScanState
 	root        string
 	isDriveRoot bool
-	exclusions  map[string]bool
+	exclusions  map[string]bool // folder names skipped everywhere
+	skipPaths   map[string]bool // folders ticked for this volume
 	hadFiles    bool
 	folders     map[string]bool // existing folder path -> seen in this scan
 	failed      []string        // folders that could not be listed
+	unvisited   map[string]bool // new folders that have not been listed yet
 	dirs        []scannedDir
 	newFolders  []pendingFolder
 	pendingN    int
@@ -60,6 +78,9 @@ type scanRun struct {
 	added       int64
 	updated     int64
 	removed     int64
+	folderCount int64
+	readWait    time.Duration // time with nothing to do but wait for the disk
+	saveTime    time.Duration // time writing to the catalogue
 }
 
 // rangeUpper returns the smallest string greater than every string that
@@ -73,28 +94,54 @@ func childPrefix(dir string) string {
 }
 
 func (a *App) scanDirectory(s *ScanState) {
-	run := &scanRun{a: a, s: s, root: s.Path, folders: map[string]bool{}}
+	layoutLock.RLock()
+	defer layoutLock.RUnlock()
+	run := &scanRun{a: a, s: s, root: s.Path, folders: map[string]bool{}, unvisited: map[string]bool{}}
 	fail := func(err error) { a.updateScan(s, func() { s.Done = true; s.Message = err.Error() }) }
 	if err := run.prepare(); err != nil {
 		fail(err)
 		return
 	}
+	began := time.Now()
 	rootErr := run.walk(s.Path)
+	stopped := errors.Is(rootErr, errScanStopped)
+	if stopped {
+		rootErr = nil
+	}
 	var dbErr error
 	if rootErr == nil {
 		dbErr = run.flush()
 	}
-	if rootErr == nil && dbErr == nil {
+	if stopped && dbErr == nil {
+		// Keep everything checked so far. Nothing is swept, because the rest of
+		// the drive has not been looked at.
+		dbErr = run.dropUnvisited()
+	}
+	if !stopped && rootErr == nil && dbErr == nil {
 		// Records are only removed after the whole drive was read, so a drive
 		// that disconnects mid-scan never loses its catalogue.
 		dbErr = run.sweep()
 	}
 	var fileCount, totalSize int64
 	_ = a.db.QueryRow(`SELECT COUNT(*),COALESCE(SUM(size),0) FROM files WHERE volume_id=?`, s.VolumeID).Scan(&fileCount, &totalSize)
-	if rootErr == nil && dbErr == nil {
+	switch {
+	case rootErr != nil || dbErr != nil:
+	case stopped:
+		// scanned_at is left alone: it records the last complete scan.
+		_, _ = a.db.Exec(`UPDATE volumes SET total_size=?,file_count=? WHERE id=?`, totalSize, fileCount, s.VolumeID)
+	default:
 		_, _ = a.db.Exec(`UPDATE volumes SET total_size=?,file_count=?,scanned_at=? WHERE id=?`, totalSize, fileCount, time.Now().Format(time.RFC3339), s.VolumeID)
+		if err := recordSpace(a.db, s.VolumeID, s.Path); err != nil {
+			log.Printf("Could not save drive space for %q: %v", s.Path, err)
+		}
 	}
 	a.clearCountCache()
+	took := time.Since(began).Round(100 * time.Millisecond)
+	workers := clampWorkers(s.Workers)
+	log.Printf("scan of %q: workers=%d folders=%d files=%d total=%s waiting-for-disk=%s saving=%s",
+		s.Path, workers, run.folderCount, fileCount, took,
+		run.readWait.Round(100*time.Millisecond), run.saveTime.Round(100*time.Millisecond))
+	log.Printf("peak memory since start: %s (low-memory mode: %t)", peakMemory(), lowMemory.Load())
 	changed := run.added+run.updated+run.removed > 0
 	if changed {
 		reclaim(a.db)
@@ -109,10 +156,15 @@ func (a *App) scanDirectory(s *ScanState) {
 		case dbErr != nil:
 			s.Errors++
 			s.Message = "Scan stopped: " + dbErr.Error()
+		case stopped:
+			s.Message = fmt.Sprintf("Scan stopped by you: %d files in the catalogue for this volume. Rescan it to finish.", fileCount)
 		case !changed:
 			s.Message = "Scan complete: no changes"
 		default:
 			s.Message = fmt.Sprintf("Scan complete: %d added, %d changed, %d removed", run.added, run.updated, run.removed)
+		}
+		if rootErr == nil && dbErr == nil && !stopped {
+			s.Message += fmt.Sprintf(" (%s, %d at once)", took, workers)
 		}
 	})
 	if changed {
@@ -134,6 +186,14 @@ func (r *scanRun) prepare() error {
 		}
 	}
 	rows.Close()
+	rels, err := loadExclusions(db, id)
+	if err != nil {
+		return err
+	}
+	r.skipPaths = map[string]bool{}
+	for _, rel := range rels {
+		r.skipPaths[pathKey(filepath.Join(r.root, filepath.FromSlash(rel)))] = true
+	}
 	frows, err := db.Query(`SELECT path FROM folders WHERE volume_id=?`, id)
 	if err != nil {
 		return err
@@ -166,61 +226,170 @@ func (r *scanRun) prepare() error {
 func (r *scanRun) markFolder(name, path, parent string) {
 	if _, ok := r.folders[path]; !ok {
 		r.newFolders = append(r.newFolders, pendingFolder{name, path, parent})
+		r.unvisited[path] = true
 	}
 	r.folders[path] = true
 }
 
-// walk lists dir and its subfolders. It returns an error only when the scan
-// root itself cannot be read, which means the drive is not really there.
-func (r *scanRun) walk(dir string) error {
+// listing is what a worker read from one folder. Workers only read the disk:
+// all scan bookkeeping and database writes stay on the calling goroutine.
+type listing struct {
+	dir        string
+	err        error
+	files      []scannedFile
+	subdirs    []string // full paths
+	unreadable int64
+	size       int64
+}
+
+func (r *scanRun) list(dir string) listing {
+	l := listing{dir: dir}
+	if r.stopping() {
+		l.err = errScanStopped
+		return l
+	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		if dir == r.root {
-			return err
-		}
-		r.a.updateScan(r.s, func() { r.s.Errors++ })
-		r.failed = append(r.failed, dir)
-		r.dirs = append(r.dirs, scannedDir{path: dir})
-		return r.maybeFlush()
+		l.err = err
+		return l
 	}
-	sd := scannedDir{path: dir, ok: true}
-	var subdirs []string
 	for _, e := range entries {
+		// A half-read folder is thrown away: comparing it with the catalogue
+		// would delete the files that had not been reached yet.
+		if r.stopping() {
+			l.err = errScanStopped
+			return l
+		}
 		p := filepath.Join(dir, e.Name())
 		if e.IsDir() {
-			if r.exclusions[strings.ToLower(e.Name())] {
-				continue
+			// Both maps are only read once the scan has started.
+			if !r.exclusions[strings.ToLower(e.Name())] && !r.skipPaths[pathKey(p)] {
+				l.subdirs = append(l.subdirs, p)
 			}
-			parent := dir
-			if r.isDriveRoot && filepath.Clean(dir) == filepath.Clean(r.root) {
-				parent = ""
-			}
-			r.markFolder(e.Name(), p, parent)
-			subdirs = append(subdirs, p)
+			continue
+		}
+		// Rules with a dot in them, such as desktop.ini, also skip files. A
+		// plain name like "bin" or "sys" only skips folders.
+		if name := strings.ToLower(e.Name()); strings.Contains(name, ".") && r.exclusions[name] {
 			continue
 		}
 		info, ierr := e.Info()
 		if ierr != nil {
-			r.a.updateScan(r.s, func() { r.s.Errors++ })
-			sd.files = append(sd.files, scannedFile{path: p, unreadable: true})
+			l.unreadable++
+			l.files = append(l.files, scannedFile{path: p, unreadable: true})
 			continue
 		}
-		sd.files = append(sd.files, scannedFile{path: p, name: e.Name(), size: info.Size(), mod: info.ModTime().Unix()})
-		r.total += info.Size()
+		l.files = append(l.files, scannedFile{path: p, name: e.Name(), size: info.Size(), mod: info.ModTime().Unix()})
+		l.size += info.Size()
 	}
-	n := int64(len(sd.files))
-	r.a.updateScan(r.s, func() { r.s.Visited += n; r.s.Message = "Checking " + dir })
-	r.dirs = append(r.dirs, sd)
-	r.pendingN += len(sd.files)
-	if err := r.maybeFlush(); err != nil {
-		return err
+	return l
+}
+
+// walk reads root and everything below it with several folders in flight. It
+// returns an error only when the scan root itself cannot be read, which means
+// the drive is not really there.
+func (r *scanRun) walk(root string) error {
+	workers := clampWorkers(r.s.Workers)
+	jobs := make(chan string)
+	// Room for every worker's result, so none is left blocked if the scan
+	// ends early.
+	results := make(chan listing, workers)
+	defer close(jobs)
+	for i := 0; i < workers; i++ {
+		go func() {
+			for dir := range jobs {
+				results <- r.list(dir)
+			}
+		}()
 	}
-	for _, sub := range subdirs {
-		if err := r.walk(sub); err != nil {
-			return err
+	queue := []string{root} // taken from the end, so the walk stays depth first
+	busy := 0
+	for len(queue) > 0 || busy > 0 {
+		if r.stopping() {
+			return errScanStopped
+		}
+		var send chan string
+		var next string
+		if len(queue) > 0 && busy < workers {
+			send, next = jobs, queue[len(queue)-1]
+		}
+		waiting := time.Now()
+		select {
+		case send <- next:
+			queue = queue[:len(queue)-1]
+			busy++
+		case l := <-results:
+			r.readWait += time.Since(waiting)
+			busy--
+			subdirs, err := r.record(l)
+			if err != nil {
+				return err
+			}
+			for i := len(subdirs) - 1; i >= 0; i-- {
+				queue = append(queue, subdirs[i])
+			}
 		}
 	}
 	return nil
+}
+
+// record adds one folder's listing to the scan and returns the subfolders
+// still to be read.
+func (r *scanRun) record(l listing) ([]string, error) {
+	if errors.Is(l.err, errScanStopped) {
+		return nil, errScanStopped
+	}
+	if l.err != nil {
+		if l.dir == r.root {
+			return nil, l.err
+		}
+		r.a.updateScan(r.s, func() { r.s.Errors++ })
+		r.failed = append(r.failed, l.dir)
+		r.dirs = append(r.dirs, scannedDir{path: l.dir})
+		delete(r.unvisited, l.dir)
+		return nil, r.maybeFlush()
+	}
+	parent := l.dir
+	if r.isDriveRoot && filepath.Clean(l.dir) == filepath.Clean(r.root) {
+		parent = ""
+	}
+	for _, p := range l.subdirs {
+		r.markFolder(filepath.Base(p), p, parent)
+	}
+	r.total += l.size
+	r.folderCount++
+	n := int64(len(l.files))
+	r.a.updateScan(r.s, func() {
+		r.s.Visited += n
+		r.s.Errors += l.unreadable
+		r.s.Message = "Checking " + l.dir
+	})
+	r.dirs = append(r.dirs, scannedDir{path: l.dir, files: l.files, ok: true})
+	delete(r.unvisited, l.dir)
+	r.pendingN += len(l.files)
+	return l.subdirs, r.maybeFlush()
+}
+
+func (r *scanRun) stopping() bool {
+	r.a.mu.Lock()
+	defer r.a.mu.Unlock()
+	return r.s.Stopping
+}
+
+// dropUnvisited removes new folders that a stopped scan saw but never opened,
+// so the tree does not show them as empty.
+func (r *scanRun) dropUnvisited() error {
+	tx, err := r.a.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for p := range r.unvisited {
+		if _, err := tx.Exec(`DELETE FROM folders WHERE volume_id=? AND path=?`, r.s.VolumeID, p); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (r *scanRun) maybeFlush() error {
@@ -233,8 +402,25 @@ func (r *scanRun) maybeFlush() error {
 // storedChildren returns the catalogued files directly inside dir. The path
 // index is read in order and each subfolder's range is skipped in one step,
 // so a folder's deep contents are never read just to list its own files.
-func storedChildren(tx *sql.Tx, volumeID int64, dir string) (map[string]storedFile, error) {
+func storedChildren(tx *sql.Tx, volumeID int64, dir string, once bool) (map[string]storedFile, error) {
 	prefix := childPrefix(dir)
+	if once {
+		rows, err := tx.Query(`SELECT f.id,d.prefix||f.name,f.size,f.modified FROM dirs d JOIN files f ON f.dir_id=d.id WHERE d.volume_id=? AND d.prefix=?`, volumeID, prefix)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]storedFile{}
+		for rows.Next() {
+			var f storedFile
+			var p string
+			if err := rows.Scan(&f.id, &p, &f.size, &f.mod); err != nil {
+				return nil, err
+			}
+			out[p] = f
+		}
+		return out, rows.Err()
+	}
 	upper := rangeUpper(prefix)
 	out := map[string]storedFile{}
 	from := prefix
@@ -276,7 +462,17 @@ func (r *scanRun) flush() error {
 	if len(r.dirs) == 0 && len(r.newFolders) == 0 {
 		return nil
 	}
+	start := time.Now()
+	defer func() { r.saveTime += time.Since(start) }()
 	id := r.s.VolumeID
+	once, err := pathsStoredOnce(r.a.db)
+	if err != nil {
+		return err
+	}
+	insert := `INSERT INTO files(volume_id,name,path,size,modified,extension) VALUES(?,?,?,?,?,?)`
+	if once {
+		insert = `INSERT INTO files(volume_id,name,dir_id,size,modified,extension) VALUES(?1,?2,(SELECT id FROM dirs WHERE volume_id=?1 AND prefix=?3),?4,?5,?6)`
+	}
 	tx, err := r.a.db.Begin()
 	if err != nil {
 		return err
@@ -287,7 +483,7 @@ func (r *scanRun) flush() error {
 			return err
 		}
 	}
-	ins, err := tx.Prepare(`INSERT INTO files(volume_id,name,path,size,modified,extension) VALUES(?,?,?,?,?,?)`)
+	ins, err := tx.Prepare(insert)
 	if err != nil {
 		return err
 	}
@@ -309,7 +505,7 @@ func (r *scanRun) flush() error {
 		}
 		stored := map[string]storedFile{}
 		if r.hadFiles {
-			if stored, err = storedChildren(tx, id, d.path); err != nil {
+			if stored, err = storedChildren(tx, id, d.path, once); err != nil {
 				return err
 			}
 		}
@@ -319,7 +515,14 @@ func (r *scanRun) flush() error {
 			switch {
 			case f.unreadable:
 			case !exists:
-				if _, err := ins.Exec(id, f.name, f.path, f.size, f.mod, strings.ToLower(filepath.Ext(f.name))); err != nil {
+				location := f.path
+				if once {
+					location = f.path[:len(f.path)-len(f.name)]
+					if _, err := tx.Exec(`INSERT OR IGNORE INTO dirs(volume_id,prefix) VALUES(?,?)`, id, location); err != nil {
+						return err
+					}
+				}
+				if _, err := ins.Exec(id, f.name, location, f.size, f.mod, strings.ToLower(filepath.Ext(f.name))); err != nil {
 					return err
 				}
 				added++
@@ -359,6 +562,14 @@ func (r *scanRun) sweep() error {
 		}
 	}
 	sort.Strings(gone)
+	once, err := pathsStoredOnce(r.a.db)
+	if err != nil {
+		return err
+	}
+	under := `path>=? AND path<?`
+	if once {
+		under = `dir_id IN (SELECT id FROM dirs WHERE prefix>=? AND prefix<?)`
+	}
 	tx, err := r.a.db.Begin()
 	if err != nil {
 		return err
@@ -373,7 +584,7 @@ func (r *scanRun) sweep() error {
 		}
 		prefix := childPrefix(p)
 		last = prefix
-		res, err := tx.Exec(`DELETE FROM files WHERE volume_id=? AND path>=? AND path<?`, id, prefix, rangeUpper(prefix))
+		res, err := tx.Exec(`DELETE FROM files WHERE volume_id=? AND `+under, id, prefix, rangeUpper(prefix))
 		if err != nil {
 			return err
 		}
@@ -384,12 +595,17 @@ func (r *scanRun) sweep() error {
 		}
 	}
 	rootPrefix := childPrefix(r.root)
-	res, err := tx.Exec(`DELETE FROM files WHERE volume_id=? AND NOT (path>=? AND path<?)`, id, rootPrefix, rangeUpper(rootPrefix))
+	res, err := tx.Exec(`DELETE FROM files WHERE volume_id=? AND NOT (`+under+`)`, id, rootPrefix, rangeUpper(rootPrefix))
 	if err != nil {
 		return err
 	}
 	n, _ := res.RowsAffected()
 	removed += n
+	if once {
+		if _, err := tx.Exec(`DELETE FROM dirs WHERE volume_id=? AND NOT EXISTS(SELECT 1 FROM files WHERE dir_id=dirs.id)`, id); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}

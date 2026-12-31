@@ -38,10 +38,16 @@ const filesTable = `CREATE TABLE IF NOT EXISTS files (
 // compactSchema upgrades older catalogues in place and reports whether it did,
 // so the caller can repack the container to return the freed space.
 func compactSchema(db *sql.DB, report reportFunc) (bool, error) {
+	if once, err := pathsStoredOnce(db); err != nil || once {
+		return false, err
+	}
 	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_folders_path;
 CREATE INDEX IF NOT EXISTS idx_files_volume ON files(volume_id);
 CREATE INDEX IF NOT EXISTS idx_files_volume_path ON files(volume_id,path);
 CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extension)`); err != nil {
+		return false, err
+	}
+	if once, err := pathsStoredOnce(db); err != nil || once {
 		return false, err
 	}
 	var version int
@@ -107,7 +113,7 @@ CREATE INDEX IF NOT EXISTS idx_files_volume_extension ON files(volume_id,extensi
 func upgradeSearchTrigger(db *sql.DB) error {
 	var sqlText string
 	err := db.QueryRow(`SELECT sql FROM sqlite_master WHERE type='trigger' AND name='files_au'`).Scan(&sqlText)
-	if err == sql.ErrNoRows || (err == nil && strings.Contains(sqlText, "UPDATE OF path")) {
+	if err == sql.ErrNoRows || (err == nil && (strings.Contains(sqlText, "UPDATE OF path") || strings.Contains(sqlText, "UPDATE OF dir_id"))) {
 		return nil
 	}
 	if err != nil {
