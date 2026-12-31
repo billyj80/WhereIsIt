@@ -157,6 +157,9 @@ table.sized td>div,table.sized td span.truncate{min-width:0;max-width:none!impor
 .main-toolbar #clearSearch.hidden{display:none}
 @media(max-width:700px){
   .mobile-only{display:inline-flex!important}
+  #filters{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:14px}
+  #filters .pill:is([data-type="videos"],[data-type="audio"],[data-type="images"]){order:1}
+  #filters .pill{min-height:40px;padding-left:4px;padding-right:4px;text-align:center;white-space:nowrap}
   body>div>aside{width:min(307px,86vw)!important;z-index:40!important;transform:translateX(-100%);visibility:hidden;transition:transform .2s,visibility .2s;height:100dvh}
   body.drawer-open>div>aside{transform:none;visibility:visible}
   body.drawer-open{overflow:hidden}
